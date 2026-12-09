@@ -227,7 +227,7 @@ pub struct TerminalView {
     pending_focus: bool,
     /// The window frame this terminal was last put on screen in (`FRAME`).
     shown_in: Cell<u64>,
-    /// When the person last typed here: output right after is shown at once.
+    /// When the person last typed or sent an active pointer event here.
     typed_at: Cell<Option<Instant>>,
     /// Scrolled this gesture, in lines, toward the next whole one.
     scrolled: Point<f32>,
@@ -336,7 +336,12 @@ impl Grid {
         let dev = device_cell(cell, scale);
         self.refresh_theme(&vt::theme(), dev, (self.size_control && changed).then_some(self.fitted));
         self.ready_to_attach();
-        if !self.size_control && self.resize_vt(cols, rows) {
+        if self.size_control {
+            if dev != self.vt_cell {
+                self.vt.set_cell_size(dev.0, dev.1);
+                self.vt_cell = dev;
+            }
+        } else if self.resize_vt(cols, rows) {
             self.request_fit();
             if let Some(ch) = self.channel {
                 self.core.automatic_input(ch, &self.vt.take_replies());
@@ -762,7 +767,7 @@ impl TerminalView {
     }
 
     /// Output is drawn on a shared clock (~30 a second), so panes printing
-    /// out of step share window frames; right after typing, at once.
+    /// out of step share window frames; right after active input, at once.
     fn redraw_soon(&self, cx: &mut Context<Self>) {
         if self.typed_at.get().is_some_and(|t| t.elapsed() < Duration::from_millis(200)) {
             cx.notify();
@@ -841,6 +846,17 @@ impl TerminalView {
             && !bytes.is_empty()
         {
             g.vt.scroll_to_bottom();
+            g.core.input(ch, bytes);
+        }
+    }
+
+    fn send_pointer_input(&self, g: &Grid, bytes: &[u8], interactive: bool) {
+        if let Some(ch) = g.channel
+            && !bytes.is_empty()
+        {
+            if interactive {
+                self.typed_at.set(Some(Instant::now()));
+            }
             g.core.input(ch, bytes);
         }
     }
@@ -1247,9 +1263,7 @@ impl TerminalView {
         if g.vt.mouse_tracking() {
             let ((x, y), size) = mouse_at(&g, ev.position);
             let out = scroll_mouse_bytes(&mut g.vt, steps, ev.modifiers, x, y, size);
-            if let Some(ch) = g.channel {
-                g.core.input(ch, &out);
-            }
+            self.send_pointer_input(&g, &out, true);
         } else if n == 0 {
             return;
         } else if g.vt.alt_screen() {
@@ -1258,9 +1272,7 @@ impl TerminalView {
             for _ in 0..n {
                 out.extend(g.vt.encode_key(key, 0, 0, None, None));
             }
-            if let Some(ch) = g.channel {
-                g.core.input(ch, &out);
-            }
+            self.send_pointer_input(&g, &out, true);
         } else {
             g.vt.scroll_viewport(if up { -(n as isize) } else { n as isize });
         }
@@ -1338,9 +1350,8 @@ impl TerminalView {
         }
         let any = !g.buttons_down.is_empty();
         let bytes = g.vt.encode_mouse(action, b, mouse_mods(mods), x, y, size, any);
-        if let Some(ch) = g.channel {
-            g.core.input(ch, &bytes);
-        }
+        // Unpressed pointer motion keeps the normal output pacing.
+        self.send_pointer_input(&g, &bytes, action != GHOSTTY_MOUSE_ACTION_MOTION || button.is_some());
         true
     }
 
@@ -2346,9 +2357,11 @@ struct BidiRow {
 
 /// Visual order of a row with right-to-left text. The map and direction are
 /// indexed by visual column.
-/// Each paragraph between runs of box-drawing characters has a left-to-right
-/// base direction (as WezTerm's AutoLeftToRight), and those runs never move, so
-/// table frames keep their columns. A wide character moves with its tail cell.
+/// Each paragraph between runs of box-drawing characters takes its base
+/// direction from its first strong letter, left-to-right when it has none
+/// (UAX #9 P2-P3, as WezTerm's AutoLeftToRight). Box-drawing runs never move,
+/// so table frames keep their columns, and nor do the blanks around a
+/// paragraph's text. A wide character moves with its tail cell.
 fn bidi_row(row: &[vt::Cell]) -> Option<BidiRow> {
     if !row.iter().any(|c| c.text.chars().any(|ch| !ch.is_ascii() && starts_right_to_left(ch))) {
         return None;
@@ -2381,6 +2394,11 @@ fn bidi_row(row: &[vt::Cell]) -> Option<BidiRow> {
 /// levels in `cells`, and writes its visual order and directions. Returns
 /// whether the displayed cells changed.
 fn reorder_paragraph(row: &[vt::Cell], cells: &mut [vt::Cell], range: std::ops::Range<usize>, map: &mut [usize], rtl: &mut [bool]) -> bool {
+    // A right-to-left paragraph would carry its indent and padding to the other side.
+    let blank = |index: usize| row[index].text.trim().is_empty() && !(index > 0 && row[index - 1].wide);
+    let Some(first) = range.clone().find(|&index| !blank(index)) else { return false };
+    let last = range.clone().rev().find(|&index| !blank(index)).unwrap_or(first);
+    let range = first..last + 1;
     // Each unit is the cell range of one grapheme; a wide tail joins its head.
     let mut units: Vec<(usize, usize)> = Vec::new();
     let mut offsets = Vec::new();
@@ -2397,7 +2415,7 @@ fn reorder_paragraph(row: &[vt::Cell], cells: &mut [vt::Cell], range: std::ops::
         text.push_str(if row[index].text.is_empty() { " " } else { &row[index].text });
     }
 
-    let info = unicode_bidi::ParagraphBidiInfo::new(&text, Some(unicode_bidi::Level::ltr()));
+    let info = unicode_bidi::ParagraphBidiInfo::new(&text, None);
     if !info.has_rtl() {
         return false;
     }
@@ -2439,6 +2457,12 @@ fn starts_right_to_left(c: char) -> bool {
 
 fn is_box_drawing(cell: &vt::Cell) -> bool {
     cell.text.chars().next().is_some_and(|c| ('\u{2500}'..='\u{259F}').contains(&c))
+}
+
+/// A cell holding one of the brackets `mirrored_bracket` knows.
+fn is_paired_bracket(cell: &vt::Cell) -> bool {
+    let mut chars = cell.text.chars();
+    matches!((chars.next(), chars.next()), (Some(c), None) if mirrored_bracket(c).is_some())
 }
 
 /// Rule L4 for common paired brackets (Bidi_Mirroring_Glyph).
@@ -2613,8 +2637,10 @@ fn row_ops(row: &[vt::Cell], cell: Size<Pixels>, cursor: Option<usize>, window: 
         let fitted_size = fallback_size(c, &text_font, cell.width, window.text_system());
         let mut text = if c.text.is_empty() { " ".to_owned() } else { c.text.clone() };
         let mut positions = vec![(0, px(0.0))];
-        // Shape the cursor cell separately, so its plain glyph doesn't cover a ligature.
-        if !c.wide && fitted_size.is_none() && cursor != Some(start) {
+        // Shape the cursor cell separately, so its plain glyph doesn't cover a ligature,
+        // and each bracket of a reordered row, so the shaper's own bidi can't mirror it back.
+        let alone = |x: usize| cursor == Some(x) || (map.is_some() && is_paired_bracket(&row[x]));
+        if !c.wide && fitted_size.is_none() && !alone(start) {
             while x < row.len() {
                 let d = &row[x];
                 let same = !d.wide
@@ -2626,7 +2652,7 @@ fn row_ops(row: &[vt::Cell], cell: Size<Pixels>, cursor: Option<usize>, window: 
                     && d.underline == c.underline
                     && d.strike == c.strike;
                 // Bundled fallback icons are fitted separately from the text run.
-                if !same || cursor == Some(x) || (d.text.is_empty() && d.underline.is_none() && !d.strike) || crate::sprites::is_sprite(&d.text) || fallback_icon(&d.text, &text_font, window.text_system()).is_some() || fallback_size(d, &text_font, cell.width, window.text_system()).is_some() {
+                if !same || alone(x) || (d.text.is_empty() && d.underline.is_none() && !d.strike) || crate::sprites::is_sprite(&d.text) || fallback_icon(&d.text, &text_font, window.text_system()).is_some() || fallback_size(d, &text_font, cell.width, window.text_system()).is_some() {
                     break;
                 }
                 positions.push((text.len(), cell.width * (x - start) as f32));
@@ -2868,13 +2894,15 @@ fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, f
     let origin = bounds.origin + point(px(pad_x), px(pad_y + (spare / 2.0).floor()));
     let origin = point(snap(origin.x), snap(origin.y));
     g.origin = origin;
-    let placements = g.vt.placements();
+    let held = g.vt.render_hold_deadline().is_some();
+    let placements = g.vt.placements_for_paint().to_vec();
     let mut images = Vec::new();
     let mut keep = std::collections::HashSet::new();
     for p in &placements {
         let key = (p.image, p.generation, p.source);
         keep.insert(key);
-        if !g.images.contains_key(&key)
+        if !held
+            && !g.images.contains_key(&key)
             && let Some((w, h, bgra)) = g.vt.image_bgra(p.image, p.source)
             && let Some(buf) = image::RgbaImage::from_raw(w, h, bgra)
         {
@@ -3880,9 +3908,10 @@ mod tests {
 
             terminal.ingest([super::Stream::SizeControl { cols: 88, rows: 24, leads: false }], cx);
             assert!(terminal.grid.borrow().show_fit());
-            terminal.fit(110, 30, size(px(8.), px(18.)), 1.);
+            terminal.fit(110, 30, size(px(8.), px(18.)), 1.5);
             terminal.grid.borrow().request_fit();
             assert_eq!(terminal.dimensions(), (88, 24));
+            assert_eq!(terminal.grid.borrow().vt_cell, (12, 27));
             assert!(terminal.grid.borrow().show_fit());
 
             terminal.ingest([super::Stream::SizeControl { cols: 88, rows: 24, leads: true }], cx);
@@ -4696,6 +4725,52 @@ mod tests {
         assert!(cache.resolved.is_none());
     }
 
+    #[gpui::test]
+    fn terminal_pointer_input_prioritizes_wheel_and_button_responses(cx: &mut gpui::TestAppContext) {
+        use super::*;
+
+        cx.update(gpui_base::init);
+        let (terminal, cx) = cx.add_window_view(|_, cx| TerminalView::attach(crate::hc::offline(), "t1".into(), (40, 20), cx));
+        terminal.update_in(cx, |terminal, window, cx| {
+            terminal.grid.borrow_mut().channel = Some(7);
+            let pos = point(px(27.), px(27.));
+            let wheel = ScrollEvent {
+                position: pos,
+                delta: ScrollDelta::Lines(point(0., 4.)),
+                ..Default::default()
+            };
+            terminal.scroll(&wheel, window, cx);
+            assert!(terminal.typed_at.get().is_none(), "scrollback is local to the app");
+
+            terminal.grid.borrow_mut().vt.write(b"\x1b[?1049h");
+            terminal.scroll(&wheel, window, cx);
+            assert!(terminal.typed_at.replace(None).is_some(), "wheel sent arrow keys to the program");
+
+            terminal.grid.borrow_mut().vt.write(b"\x1b[?1003h\x1b[?1006h");
+            terminal.scroll(&wheel, window, cx);
+            assert!(terminal.typed_at.replace(None).is_some(), "wheel sent mouse input to the program");
+
+            let mods = Modifiers::default();
+            let left = Some(MouseButton::Left);
+            assert!(terminal.mouse(GHOSTTY_MOUSE_ACTION_MOTION, None, pos, mods));
+            assert!(terminal.typed_at.get().is_none(), "hover should keep normal output pacing");
+            assert!(terminal.mouse(GHOSTTY_MOUSE_ACTION_PRESS, left, pos, mods));
+            assert!(terminal.typed_at.replace(None).is_some());
+            let hover = point(px(36.), px(36.));
+            assert!(terminal.mouse(GHOSTTY_MOUSE_ACTION_MOTION, None, hover, mods));
+            assert!(terminal.typed_at.get().is_none(), "an earlier press should not turn hover into a drag");
+            let drag = point(px(45.), px(45.));
+            assert!(terminal.mouse(GHOSTTY_MOUSE_ACTION_MOTION, left, drag, mods));
+            assert!(terminal.typed_at.replace(None).is_some());
+            assert!(terminal.mouse(GHOSTTY_MOUSE_ACTION_RELEASE, left, drag, mods));
+            assert!(terminal.typed_at.replace(None).is_some());
+
+            terminal.grid.borrow_mut().channel = None;
+            terminal.scroll(&wheel, window, cx);
+            assert!(terminal.typed_at.get().is_none(), "a detached pane sends nothing");
+        });
+    }
+
     #[test]
     fn mouse_buttons_only_follow_the_pane_that_took_each_press() {
         use super::*;
@@ -5167,6 +5242,69 @@ mod tests {
                     _ => None,
                 }).collect();
                 assert_eq!(runs, expected, "cursor: {cursor:?}");
+            }
+        }).unwrap();
+        crate::settings::set((*original).clone());
+    }
+
+    #[gpui::test]
+    fn rtl_brackets_reach_the_shaper_alone(cx: &mut gpui::TestAppContext) {
+        use super::*;
+        let original = crate::settings::get();
+        let mut settings = (*original).clone();
+        settings.terminal_rtl = true;
+        crate::settings::set(settings);
+        let row: Vec<_> = "(שלום) abc".chars().map(|ch| vt::Cell { text: ch.to_string(), ..Default::default() }).collect();
+        let window = cx.add_window(|_, _| Empty);
+        window.update(cx, |_, window, _| {
+            let ops = row_ops(&row, size(px(8.), px(16.)), None, window);
+            let runs: Vec<_> = ops.iter().filter_map(|op| match op {
+                RowOp::Text { line, .. } => Some(line.text.to_string()),
+                _ => None,
+            }).collect();
+            // The brackets are mirrored already; a shaper that saw them beside the
+            // letters would run its own bidi and mirror them back.
+            for run in &runs {
+                let bracket = run.chars().any(|c| "()".contains(c));
+                assert!(!bracket || run.chars().count() == 1, "a bracket shaped with its neighbours: {runs:?}");
+            }
+        }).unwrap();
+        crate::settings::set((*original).clone());
+    }
+
+    // A real shaper runs its own bidi over a run and mirrors brackets again.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn rtl_brackets_are_drawn_mirrored_once() {
+        use super::*;
+        use std::borrow::Cow;
+        let fonts = Arc::new(gpui_wgpu::CosmicTextSystem::new_without_system_fonts(crate::settings::DEFAULT_FONT));
+        fonts.add_fonts(vec![Cow::Borrowed(include_bytes!("../assets/fonts/JetBrainsMono-Variable.ttf"))]).unwrap();
+        let mut cx = gpui::TestAppContext::build_with_text_system(gpui::TestDispatcher::new(0), None, fonts);
+        let original = crate::settings::get();
+        let mut settings = (*original).clone();
+        settings.terminal_rtl = true;
+        crate::settings::set(settings);
+        let window = cx.add_window(|_, _| Empty);
+        window.update(&mut cx, |_, window, _| {
+            // Wide enough for the fallback Hebrew, which a narrower cell shapes letter by letter.
+            let cell = size(px(12.), px(16.));
+            let ops = |text: &str, window: &mut Window| {
+                let row: Vec<_> = text.chars().map(|ch| vt::Cell { text: ch.to_string(), ..Default::default() }).collect();
+                row_ops(&row, cell, None, window)
+            };
+            let glyphs = |ops: Vec<RowOp>| ops.into_iter().filter_map(|op| match op {
+                RowOp::Text { line, .. } => Some(line.runs.iter().flat_map(|run| &run.glyphs)
+                    .map(|glyph| (line.text[glyph.index..].chars().next().unwrap(), glyph.id)).collect::<Vec<_>>()),
+                _ => None,
+            }).flatten().collect::<Vec<_>>();
+            for text in ["(שלום)", "זה (שלום) עולם", "שלום [א] {ב}"] {
+                for (ch, id) in glyphs(ops(text, window)) {
+                    if mirrored_bracket(ch).is_some() {
+                        let alone = glyphs(ops(&ch.to_string(), window));
+                        assert_eq!(id, alone[0].1, "{text}: {ch} drawn as another glyph");
+                    }
+                }
             }
         }).unwrap();
         crate::settings::set((*original).clone());
@@ -6491,7 +6629,7 @@ mod tests {
     fn bidi_row_numbers_and_mixed_runs_follow_uax9() {
         assert_eq!(bidi_visual("abc אבג 123"), "abc 123 גבא");
         assert_eq!(bidi_visual("abc שלום 123 עולם xyz"), "abc םלוע 123 םולש xyz");
-        assert_eq!(bidi_visual("קובץ config.toml לא נמצא"), "ץבוק config.toml אצמנ אל");
+        assert_eq!(bidi_visual("קובץ config.toml לא נמצא"), "אצמנ אל config.toml ץבוק");
         assert_eq!(bidi_visual("אב 12"), "12 בא");
         assert_eq!(bidi_visual("שלום     "), "םולש     ");
         assert_eq!(bidi_visual("א 12 ב"), "ב 12 א");
@@ -6531,6 +6669,22 @@ mod tests {
         assert_eq!(bidi_visual("א «ב» ג"), "ג «ב» א");
         assert_eq!(bidi_visual("│ שלום │ עולם │"), "│ םולש │ םלוע │");
         assert_eq!(bidi_visual("─אב─גד─"), "─בא─דג─");
+    }
+
+    #[test]
+    fn bidi_row_reads_a_bracketed_word_opening_a_hebrew_line_first() {
+        assert_eq!(bidi_visual("(הערה) שלום"), "םולש (הרעה)");
+        assert_eq!(bidi_visual("[א] ב"), "ב [א]");
+    }
+
+    #[test]
+    fn bidi_row_ends_a_hebrew_line_with_its_period() {
+        assert_eq!(bidi_visual("שלום."), ".םולש");
+        assert_eq!(bidi_visual("שלום עולם!"), "!םלוע םולש");
+        // The text keeps the columns it takes: indent and padding stay put.
+        assert_eq!(bidi_visual("  שלום.   "), "  .םולש   ");
+        // A line opening with a Latin letter stays left-to-right.
+        assert_eq!(bidi_visual("abc שלום."), "abc םולש.");
     }
 
     #[test]
